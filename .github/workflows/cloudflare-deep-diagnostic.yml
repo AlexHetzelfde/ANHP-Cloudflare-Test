@@ -106,7 +106,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p browser-diagnostics
-          cat > browser-diagnostics/inspect.py <<'PY'
+          cat > browser-diagnostics/browser_check.py <<'PY'
           from playwright.sync_api import sync_playwright
           from urllib.parse import urlsplit
           import json, time
@@ -165,7 +165,7 @@ jobs:
                       page.close()
                   browser.close()
           PY
-          python3 browser-diagnostics/inspect.py
+          python3 browser-diagnostics/browser_check.py
       - name: Upload browser report
         if: always()
         uses: actions/upload-artifact@v4
