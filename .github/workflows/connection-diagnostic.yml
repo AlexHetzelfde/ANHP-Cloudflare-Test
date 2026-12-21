@@ -1,0 +1,41 @@
+
+name: ANHP Connection Diagnostic
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Identify GitHub network
+        run: |
+          echo "=== PUBLIC IP AND NETWORK ==="
+          curl -sS --max-time 15 https://ipinfo.io/json
+          echo ""
+
+      - name: Inspect TLS connection
+        shell: bash
+        run: |
+          HOST="zaanstad.progressiefnederland.nl"
+
+          echo "=== OPENSSL VERSION ==="
+          openssl version
+
+          echo ""
+          echo "=== TLS HANDSHAKE ==="
+          timeout 20 openssl s_client \
+            -connect "$HOST:443" \
+            -servername "$HOST" \
+            -alpn "h2,http/1.1" \
+            </dev/null 2>&1 |
+            grep -Ei 'Protocol|Cipher|ALPN|Verify return|subject=|issuer=' || true
+
+      - name: Inspect HTTP connection
+        run: |
+          URL="https://zaanstad.progressiefnederland.nl/nieuws/"
+
+          echo "=== CURL TLS AND HTTP DETAILS ==="
+          curl -v --http1.1 --max-time 30 \
+            -o /dev/null "$URL" 2>&1 |
+            grep -Ei 'Connected to|TLS|SSL connection|ALPN|HTTP/|cf-ray|cf-mitigated|server:' || true
