@@ -63,14 +63,14 @@ jobs:
         run: npm test
 
       - name: Live-test tegen Progressief Nederland
-        if: ${{ inputs.live_smoke }}
+        if: ${{ inputs.live_smoke || github.event_name == 'push' }}
         working-directory: anhp-base/kern
         run: |
           node <<'NODE'
           const { haalOp, wisHostRoutes } = require("./basis/hulpmiddelen");
           (async () => {
             try {
-              const html = await haalOp("https://zaanstad.progressiefnederland.nl/nieuws/", 1);
+              const html = await haalOp("https://zaanstad.progressiefnederland.nl/nieuws/", 1, { firefoxFallback: true });
               if (!html || html.length < 500) throw new Error("De live pagina leverde te weinig HTML op.");
               if (/Just a moment|Checking your browser|challenge-platform/i.test(html.slice(0, 5000))) {
                 throw new Error("De live pagina bevat nog een Cloudflare-uitdaging.");
