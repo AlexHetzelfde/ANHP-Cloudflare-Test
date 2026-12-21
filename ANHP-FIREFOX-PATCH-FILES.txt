@@ -1,0 +1,12 @@
+kern/basis/firefox-ophalen.js
+kern/basis/hulpmiddelen.js
+kern/gereedschap/bron-ontdekking.js
+kern/gereedschap/valideer-bronnen.js
+kern/scrapers/scraper-register.js
+kern/package.json
+kern/tests/firefox-ophalen.test.js
+kern/tests/ontdekking-blokkade.test.js
+.github/workflows/bron-toevoegen.yml
+.github/workflows/bron-herstellen.yml
+.github/workflows/nh-anp-run.yml
+.github/workflows/controle.yml

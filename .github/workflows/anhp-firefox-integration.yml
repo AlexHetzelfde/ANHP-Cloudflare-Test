@@ -1,0 +1,87 @@
+name: Test ANHP Firefox-integratie
+
+on:
+  workflow_dispatch:
+    inputs:
+      live_smoke:
+        description: "Test ook de echte Progressief Nederland-pagina"
+        type: boolean
+        required: true
+        default: false
+  push:
+    branches:
+      - anhp-firefox-integration
+    paths:
+      - "kern/**"
+      - "ANHP-FIREFOX-PATCH-FILES.txt"
+      - ".github/workflows/anhp-firefox-integration.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout integratiebestanden
+        uses: actions/checkout@v4
+
+      - name: Checkout productie-ANHP als ongewijzigde basis
+        uses: actions/checkout@v4
+        with:
+          repository: AlexHetzelfde/ANHP
+          ref: main
+          path: anhp-base
+
+      - name: Alleen de gewijzigde en nieuwe bestanden over de basis leggen
+        shell: bash
+        run: |
+          while IFS= read -r bestand; do
+            [ -z "$bestand" ] && continue
+            mkdir -p "anhp-base/$(dirname "$bestand")"
+            cp "$bestand" "anhp-base/$bestand"
+          done < ANHP-FIREFOX-PATCH-FILES.txt
+
+      - name: Node.js instellen
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: anhp-base/kern/package.json
+
+      - name: Dependencies installeren
+        working-directory: anhp-base/kern
+        run: npm install --no-audit --no-fund
+
+      - name: Firefox installeren
+        working-directory: anhp-base/kern
+        run: npx playwright install --with-deps firefox
+
+      - name: Volledige bestaande ANHP-tests uitvoeren, inclusief nieuwe Firefox-tests
+        working-directory: anhp-base/kern
+        run: npm test
+
+      - name: Live-test tegen Progressief Nederland
+        if: ${{ inputs.live_smoke }}
+        working-directory: anhp-base/kern
+        run: |
+          node <<'NODE'
+          const { haalOp, wisHostRoutes } = require("./basis/hulpmiddelen");
+          (async () => {
+            try {
+              const html = await haalOp("https://zaanstad.progressiefnederland.nl/nieuws/", 1);
+              if (!html || html.length < 500) throw new Error("De live pagina leverde te weinig HTML op.");
+              if (/Just a moment|Checking your browser|challenge-platform/i.test(html.slice(0, 5000))) {
+                throw new Error("De live pagina bevat nog een Cloudflare-uitdaging.");
+              }
+              console.log("Live Firefox-fallback geslaagd: " + html.length + " HTML-tekens opgehaald.");
+            } finally {
+              wisHostRoutes();
+              await require("./basis/firefox-ophalen").sluitFirefox();
+            }
+          })().catch((fout) => {
+            console.error(fout.stack || fout.message);
+            process.exitCode = 1;
+          });
+          NODE
