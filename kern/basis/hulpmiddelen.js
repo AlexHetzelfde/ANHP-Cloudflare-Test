@@ -619,7 +619,7 @@ async function probeerAlternatieveRoutes(url, hostname, fout, opties, timeoutMs,
   const stil = Boolean(opties.stil);
 
   // Alleen een Cloudflare-JavaScriptuitdaging activeert automatisch Firefox.
-  if (fout.blokkade && fout.blokkade.soort === "cloudflare-uitdaging" && vasteRoute !== "firefox") {
+  if (opties.firefoxFallback === true && fout.blokkade && fout.blokkade.soort === "cloudflare-uitdaging" && vasteRoute !== "firefox") {
     probeerd.push("firefox");
     try {
       const { haalViaFirefox } = require("./firefox-ophalen");

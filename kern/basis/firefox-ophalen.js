@@ -1,7 +1,7 @@
 // kern/basis/firefox-ophalen.js
 // Playwright/Firefox transport. Returns rendered HTML to the existing ANHP pipeline.
 "use strict";
-const DEFAULT_TIMEOUT_MS=45_000, DEFAULT_SETTLE_MS=1_800, DEFAULT_MEERLADEN_MAX=5, IDLE_CLOSE_MS=8_000;
+const DEFAULT_TIMEOUT_MS=45_000, DEFAULT_SETTLE_MS=process.env.NHANP_TEST_SNEL === "1" ? 100 : 1_800, DEFAULT_MEERLADEN_MAX=5, IDLE_CLOSE_MS=8_000;
 let browserPromise=null, contextPromise=null, idleTimer=null;
 
 function maakPlaywrightFout(fout){

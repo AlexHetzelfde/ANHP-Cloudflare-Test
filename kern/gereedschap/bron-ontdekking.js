@@ -572,7 +572,9 @@ async function ontdekBronIntern(opties) {
   log.log(`Bron ophalen: ${url}`);
   let html;
   try {
-    html = await haalOp(url);
+    // Firefox is een fallback van het toevoegen/herstellen van een bron, niet van elke willekeurige run.
+    // De dagelijkse scraper gebruikt alleen een route die eerder expliciet is bewezen en opgeslagen.
+    html = await haalOp(url, 3, { firefoxFallback: true });
   } catch (fout) {
     // Een blokkade (403, 429) of serverfout (5xx, zoals een Cloudflare 520): de site laat zich nu niet lezen, maar dat
     // zegt niets over de bron zelf. De bron wordt dan toegevoegd zonder bewijs ("onbevestigd") en de dagelijkse run
