@@ -19,6 +19,40 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Diagnose Cloudflare challenge DNS
+        run: |
+          echo "=== Runner DNS configuration ==="
+          cat /etc/resolv.conf
+          echo
+          for host in brunhild.challenges.cloudflare.com challenges.cloudflare.com cloudflare.com; do
+            echo "=== $host: system resolver ==="
+            getent ahosts "$host" || true
+            echo "=== $host: dig default resolver ==="
+            dig "$host" A +time=3 +tries=1 || true
+            echo "=== $host: Cloudflare public resolver ==="
+            dig @1.1.1.1 "$host" A +time=3 +tries=1 || true
+            echo "=== $host: Google public resolver ==="
+            dig @8.8.8.8 "$host" A +time=3 +tries=1 || true
+            echo
+          done
+          echo "=== Node.js DNS lookup ==="
+          node - <<'NODE'
+          const dns = require('node:dns').promises;
+          (async () => {
+            for (const host of [
+              'brunhild.challenges.cloudflare.com',
+              'challenges.cloudflare.com',
+              'cloudflare.com'
+            ]) {
+              try {
+                console.log(host, await dns.lookup(host, { all: true }));
+              } catch (error) {
+                console.log(host, error.code, error.message);
+              }
+            }
+          })();
+          NODE
+
       - name: Install Playwright and Chromium
         run: |
           npm init -y
