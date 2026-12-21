@@ -2,7 +2,7 @@
 // Playwright/Firefox transport. Returns rendered HTML to the existing ANHP pipeline.
 "use strict";
 const DEFAULT_TIMEOUT_MS=45_000, DEFAULT_SETTLE_MS=process.env.NHANP_TEST_SNEL === "1" ? 100 : 1_800, DEFAULT_MEERLADEN_MAX=5, IDLE_CLOSE_MS=8_000;
-let browserPromise=null, contextPromise=null, idleTimer=null;
+let browserPromise=null, contextPromise=null, idleTimer=null, actieveVerzoeken=0;
 
 function maakPlaywrightFout(fout){
   if(/executable doesn't exist|browserType\.launch/i.test(String(fout&&fout.message))){
@@ -51,6 +51,7 @@ async function klikMeerLaden(page,max,log){
   return gedaan;
 }
 function planAfsluiten(){
+  if(actieveVerzoeken>0)return;
   if(idleTimer)clearTimeout(idleTimer);
   idleTimer=setTimeout(()=>{void sluitFirefox();},IDLE_CLOSE_MS);
   if(idleTimer.unref)idleTimer.unref();
@@ -59,6 +60,7 @@ async function haalViaFirefox(url,opties={}){
   let u;try{u=new URL(url);}catch{throw new Error("Firefox kreeg geen geldige url: "+url);}
   if(!["http:","https:"].includes(u.protocol))throw new Error("Firefox ondersteunt alleen http(s)-urls: "+url);
   if(idleTimer){clearTimeout(idleTimer);idleTimer=null;}
+  actieveVerzoeken++;
   let page;
   try{
     const context=await contextVoorBrowser();page=await context.newPage();
@@ -76,9 +78,14 @@ async function haalViaFirefox(url,opties={}){
     if(!html||html.length<50)throw new Error("Firefox kreeg geen bruikbare HTML terug voor "+url+".");
     return html;
   }catch(f){throw maakPlaywrightFout(f);}
-  finally{if(page)await page.close().catch(()=>{});planAfsluiten();}
+  finally{
+    if(page)await page.close().catch(()=>{});
+    actieveVerzoeken=Math.max(0,actieveVerzoeken-1);
+    if(actieveVerzoeken===0)planAfsluiten();
+  }
 }
 async function sluitFirefox(){
+  if(actieveVerzoeken>0)return;
   if(idleTimer){clearTimeout(idleTimer);idleTimer=null;}
   const cp=contextPromise,bp=browserPromise;contextPromise=null;browserPromise=null;
   if(cp){try{await(await cp).close();}catch{}}

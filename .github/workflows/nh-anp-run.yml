@@ -157,7 +157,7 @@ jobs:
         working-directory: kern
         shell: bash
         run: |
-          if grep -R --include='*.json' -E '"ophaalroute"[[:space:]]*:[[:space:]]*"firefox"' "gemeenten/$NHANP_GEMEENTE/bronnen" "gemeenten/_regio/bronnen" >/dev/null 2>&1; then
+          if grep -R --include='*.json' -E '"ophaalroute"[[:space:]]*:[[:space:]]*"firefox"' "../gemeenten/$NHANP_GEMEENTE/bronnen" "../gemeenten/_regio/bronnen" >/dev/null 2>&1; then
             npx playwright install --with-deps firefox
           else
             echo "Geen bron met ophaalroute firefox in $NHANP_GEMEENTE of _regio; browserinstallatie overgeslagen."
