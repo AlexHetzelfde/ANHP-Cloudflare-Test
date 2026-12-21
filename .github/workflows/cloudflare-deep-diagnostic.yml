@@ -1,0 +1,169 @@
+name: Cloudflare deep diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/cloudflare-deep-diagnostic.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  network:
+    name: Network checks - ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            label: Ubuntu 26.04
+          - runner: macos-26
+            label: macOS 26
+          - runner: windows-2025-vs2026
+            label: Windows 2025 vs 2026
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - name: DNS, TLS and HTTP diagnostics
+        shell: bash
+        run: |
+          set +e
+          mkdir -p deep-diagnostics
+          exec > >(tee deep-diagnostics/report.txt) 2>&1
+          echo "UTC: $(date -u)"
+          echo "Runner: $RUNNER_OS / $RUNNER_ARCH / $RUNNER_NAME"
+          uname -a 2>/dev/null || ver
+          echo
+          echo "=== IPv4 / IPv6 reachability ==="
+          for URL in https://api.ipify.org https://api64.ipify.org; do
+            echo "-- $URL"
+            curl -fsS --connect-timeout 8 --max-time 12 "$URL" 2>&1 || true
+            echo
+          done
+          echo
+          echo "=== DNS record inventory via Cloudflare and Google DoH ==="
+          python3 - <<'PY'
+          import json, urllib.request
+          hosts = [
+              "brunhild.challenges.cloudflare.com",
+              "challenges.cloudflare.com",
+              "zaanstad.progressiefnederland.nl",
+              "progressiefnederland.nl",
+          ]
+          types = ["A", "AAAA", "CNAME", "HTTPS", "SVCB"]
+          resolvers = [
+              ("Cloudflare", "https://cloudflare-dns.com/dns-query?name={}&type={}", {"accept":"application/dns-json"}),
+              ("Google", "https://dns.google/resolve?name={}&type={}", {}),
+          ]
+          for host in hosts:
+              print("\\n###", host)
+              for resolver, template, headers in resolvers:
+                  for typ in types:
+                      try:
+                          req=urllib.request.Request(template.format(host,typ),headers=headers)
+                          with urllib.request.urlopen(req,timeout=10) as response:
+                              data=json.loads(response.read().decode())
+                          answers=[(x.get("type"),x.get("data"),x.get("TTL")) for x in data.get("Answer",[])]
+                          print(resolver,typ,"rcode=",data.get("Status"),"answers=",answers)
+                      except Exception as exc:
+                          print(resolver,typ,"ERROR",repr(exc))
+          PY
+          echo
+          echo "=== Target HTTP response metadata ==="
+          for URL in "https://zaanstad.progressiefnederland.nl/" "https://zaanstad.progressiefnederland.nl/nieuws/" "https://www.deorkaan.nl/"; do
+            echo "-- $URL"
+            curl -sS -L --connect-timeout 8 --max-time 25 -D - -o /dev/null \
+              -w 'FINAL status=%{http_code} protocol=%{http_version} remote=%{remote_ip} dns=%{time_namelookup}s tcp=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s\\n' "$URL" 2>&1 | tail -35
+          done
+          echo
+          echo "Diagnostic only: no challenge tokens, cookies or full challenge URLs are stored; no challenge-solving or access-control bypass is attempted."
+      - name: Upload network report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-network-${{ matrix.label }}
+          path: deep-diagnostics/
+          retention-days: 14
+
+  browsers:
+    name: Cross-browser challenge dependency inventory
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Playwright browsers
+        run: |
+          python3 -m pip install --upgrade pip playwright
+          python3 -m playwright install --with-deps chromium firefox webkit
+      - name: Observe normal browser navigation
+        shell: bash
+        run: |
+          mkdir -p browser-diagnostics
+          cat > browser-diagnostics/inspect.py <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          import json, time
+
+          targets = [
+              ("Progressief homepage", "https://zaanstad.progressiefnederland.nl/"),
+              ("Progressief nieuws", "https://zaanstad.progressiefnederland.nl/nieuws/"),
+              ("De Orkaan control", "https://www.deorkaan.nl/"),
+          ]
+          def safe_url(value):
+              p=urlsplit(value)
+              return p.scheme + "://" + p.netloc + p.path
+
+          with sync_playwright() as p:
+              for browser_name in ("chromium", "firefox", "webkit"):
+                  browser=getattr(p,browser_name).launch(headless=True)
+                  for label,url in targets:
+                      page=browser.new_page()
+                      requests=[]
+                      failures=[]
+                      responses=[]
+                      page.on("request", lambda req: requests.append({
+                          "method":req.method,
+                          "url":safe_url(req.url),
+                          "resource_type":req.resource_type
+                      }))
+                      page.on("requestfailed", lambda req: failures.append({
+                          "url":safe_url(req.url),
+                          "failure":req.failure
+                      }))
+                      page.on("response", lambda res: responses.append({
+                          "url":safe_url(res.url),
+                          "status":res.status,
+                          "cf_mitigated":res.headers.get("cf-mitigated"),
+                          "server":res.headers.get("server")
+                      }))
+                      result={"browser":browser_name,"target":label,"url":url}
+                      try:
+                          response=page.goto(url,wait_until="domcontentloaded",timeout=35000)
+                          page.wait_for_timeout(10000)
+                          result.update({
+                              "status":response.status if response else None,
+                              "title":page.title(),
+                              "final_url":safe_url(page.url),
+                              "body_excerpt":page.locator("body").inner_text(timeout=5000)[:1200]
+                          })
+                      except Exception as exc:
+                          result["navigation_error"]=repr(exc)
+                      result["requests"]=requests
+                      result["failures"]=failures
+                      result["responses"]=responses
+                      filename=f"browser-diagnostics/{browser_name}-{label.lower().replace(' ','-')}.json"
+                      with open(filename,"w") as f:
+                          json.dump(result,f,indent=2)
+                      print(browser_name,label,"status=",result.get("status"),"title=",result.get("title"),"failed_requests=",len(failures))
+                      page.close()
+                  browser.close()
+          PY
+          python3 browser-diagnostics/inspect.py
+      - name: Upload browser report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-browser-diagnostics
+          path: browser-diagnostics/
+          retention-days: 14
