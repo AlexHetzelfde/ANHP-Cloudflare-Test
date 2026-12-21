@@ -8,7 +8,7 @@ on:
 
 jobs:
   compare:
-    name: \${{ matrix.label }}
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
@@ -19,7 +19,7 @@ jobs:
             label: Windows
           - runner: macos-latest
             label: macOS
-    runs-on: \${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - name: Record runner and outbound network identity
