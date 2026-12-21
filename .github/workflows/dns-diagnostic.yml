@@ -11,6 +11,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
+      - name: Test IPv4 and IPv6 connectivity to challenge host
+        run: |
+          HOST="brunhild.challenges.cloudflare.com"
+          echo "=== IPv6 routes ==="
+          ip -6 route || true
+          echo
+          echo "=== Explicit AAAA lookup ==="
+          dig "$HOST" AAAA +short
+          echo
+          echo "=== IPv4 lookup ==="
+          dig "$HOST" A +short
+          echo
+          echo "=== IPv6 HTTPS connectivity ==="
+          curl -6 -Iv --connect-timeout 8 --max-time 12 "https://$HOST/" || true
+          echo
+          echo "=== IPv4 HTTPS connectivity (expected to have no address) ==="
+          curl -4 -Iv --connect-timeout 8 --max-time 12 "https://$HOST/" || true
+
       - name: Check challenge hostname resolution
         run: |
           echo "Runner:"
