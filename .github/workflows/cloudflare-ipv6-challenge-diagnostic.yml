@@ -41,7 +41,7 @@ jobs:
           curl -4fsS --connect-timeout 8 --max-time 12 https://api.ipify.org || true
           echo
           echo "IPv6:"
-          curl -6fsS --connect-timeout 8 --max-time 12 https://api64.ipify.org || true
+          curl -6fsS --connect-timeout 8 --max-time 12 https://api64.ipify.org 2>&1 || true
           echo
 
           python3 - <<'PY'
@@ -78,7 +78,9 @@ jobs:
               for addr in sorted(set(aaaa)):
                   print("DIRECT IPv6 TCP+TLS:",addr)
                   try:
-                      raw=socket.create_connection((addr,443,0,0),timeout=8)
+                      raw=socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                      raw.settimeout(8)
+                      raw.connect((addr,443,0,0))
                       with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as tls:
                           cert=tls.getpeercert()
                           print("  CONNECTED protocol=",tls.version(),"cipher=",tls.cipher(),"cert_subject=",cert.get("subject"))
