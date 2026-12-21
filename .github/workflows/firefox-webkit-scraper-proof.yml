@@ -1,0 +1,130 @@
+name: Firefox and WebKit scraper proof of concept
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/firefox-webkit-scraper-proof.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  browser-scrape:
+    name: Browser extraction - Firefox and WebKit
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout test repository
+        uses: actions/checkout@v4
+
+      - name: Install Playwright and browser engines
+        run: |
+          python3 -m pip install --upgrade pip playwright
+          python3 -m playwright install --with-deps firefox webkit
+
+      - name: Fetch and inspect pages using normal browser navigation
+        shell: bash
+        run: |
+          mkdir -p scraper-proof
+          cat > scraper-proof/browser_scrape.py <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          import hashlib, json, re, time
+
+          TARGETS = [
+              ("progressief_home", "https://zaanstad.progressiefnederland.nl/"),
+              ("progressief_nieuws", "https://zaanstad.progressiefnederland.nl/nieuws/"),
+              ("deorkaan_control", "https://www.deorkaan.nl/"),
+          ]
+          ENGINES = ("firefox", "webkit")
+          REPEATS = 2
+
+          def clean_url(value):
+              p = urlsplit(value)
+              return p.scheme + "://" + p.netloc + p.path
+
+          def inspect_page(page):
+              return page.evaluate("""() => {
+                const body = document.body?.innerText || "";
+                const anchors = [...document.querySelectorAll("a[href]")];
+                const sameHost = anchors.filter(a => {
+                  try { return new URL(a.href).hostname === location.hostname; }
+                  catch { return false; }
+                });
+                const articleLinks = sameHost.filter(a => {
+                  const p = new URL(a.href).pathname;
+                  return p !== "/" && !p.startsWith("/nieuws/") &&
+                    !p.startsWith("/category/") && !p.startsWith("/tag/") &&
+                    !p.startsWith("/page/") && !p.includes("#");
+                });
+                const headings = [...document.querySelectorAll("h1,h2,h3")]
+                  .map(x => (x.innerText || "").trim()).filter(Boolean).slice(0, 30);
+                const links = [...new Map(articleLinks.map(a => [a.href, {
+                  url: a.href.split("?")[0].split("#")[0],
+                  text: (a.innerText || a.getAttribute("aria-label") || "").trim().slice(0, 180)
+                }])).values()].slice(0, 50);
+                return {
+                  title: document.title,
+                  final_url: location.href.split("?")[0].split("#")[0],
+                  body_chars: body.length,
+                  body_sha256: null,
+                  body_excerpt: body.slice(0, 1800),
+                  headings,
+                  same_host_link_count: sameHost.length,
+                  candidate_article_link_count: links.length,
+                  candidate_article_links: links
+                };
+              }""")
+
+          results = []
+          with sync_playwright() as p:
+            for engine_name in ENGINES:
+              browser = getattr(p, engine_name).launch(headless=True)
+              for target_name, url in TARGETS:
+                for attempt in range(1, REPEATS + 1):
+                  context = browser.new_context(locale="nl-NL", timezone_id="Europe/Amsterdam")
+                  page = context.new_page()
+                  response = None
+                  item = {"engine": engine_name, "target": target_name, "attempt": attempt, "requested_url": url}
+                  try:
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(4500)
+                    data = inspect_page(page)
+                    data["body_sha256"] = hashlib.sha256(data["body_excerpt"].encode()).hexdigest()
+                    item.update(data)
+                    item["http_status"] = response.status if response else None
+                    item["is_challenge"] = bool(re.search(r"just a moment|beveiliging wordt geverifieerd|checking your browser", data["title"] + " " + data["body_excerpt"], re.I))
+                    item["looks_like_real_content"] = (
+                      item["http_status"] == 200 and not item["is_challenge"] and
+                      data["body_chars"] > 800 and bool(data["title"])
+                    )
+                  except Exception as exc:
+                    item["error"] = repr(exc)
+                    item["looks_like_real_content"] = False
+                  results.append(item)
+                  print(engine_name, target_name, "attempt", attempt,
+                        "status", item.get("http_status"), "real_content", item["looks_like_real_content"],
+                        "body_chars", item.get("body_chars"), "article_links", item.get("candidate_article_link_count"))
+                  context.close()
+                  time.sleep(2)
+              browser.close()
+
+          with open("scraper-proof/results.json", "w", encoding="utf-8") as f:
+            json.dump(results, f, ensure_ascii=False, indent=2)
+
+          # Fail the proof if either engine cannot repeatedly retrieve actual target pages.
+          target_results = [x for x in results if x["target"].startswith("progressief_")]
+          failed = [x for x in target_results if not x.get("looks_like_real_content")]
+          if failed:
+            raise SystemExit(f"{len(failed)} of {len(target_results)} target-page browser fetches did not return real page content.")
+          PY
+          python3 scraper-proof/browser_scrape.py
+
+      - name: Upload extraction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-webkit-scraper-proof
+          path: scraper-proof/
+          retention-days: 14
