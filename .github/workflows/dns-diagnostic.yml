@@ -1,0 +1,42 @@
+name: Cloudflare challenge DNS diagnostic
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/dns-diagnostic.yml"
+
+jobs:
+  dns-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check challenge hostname resolution
+        run: |
+          echo "Runner:"
+          uname -a
+          echo
+          echo "Resolver configuration:"
+          cat /etc/resolv.conf
+          echo
+          for host in brunhild.challenges.cloudflare.com challenges.cloudflare.com cloudflare.com; do
+            echo "===== $host / system resolver ====="
+            getent ahosts "$host" || true
+            echo "===== $host / default DNS ====="
+            dig "$host" A +time=3 +tries=1 || true
+            echo "===== $host / Cloudflare DNS 1.1.1.1 ====="
+            dig @1.1.1.1 "$host" A +time=3 +tries=1 || true
+            echo "===== $host / Google DNS 8.8.8.8 ====="
+            dig @8.8.8.8 "$host" A +time=3 +tries=1 || true
+            echo
+          done
+          echo "===== Node.js lookup ====="
+          node - <<'NODE'
+          const dns = require('node:dns').promises;
+          (async () => {
+            for (const host of ['brunhild.challenges.cloudflare.com', 'challenges.cloudflare.com', 'cloudflare.com']) {
+              try { console.log(host, JSON.stringify(await dns.lookup(host, {all:true}))); }
+              catch (e) { console.log(host, e.code, e.message); }
+            }
+          })();
+          NODE
