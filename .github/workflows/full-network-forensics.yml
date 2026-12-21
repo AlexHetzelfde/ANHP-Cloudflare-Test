@@ -1,0 +1,248 @@
+name: Full network and Cloudflare diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/full-network-forensics.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  network-forensics:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            label: Ubuntu latest
+          - runner: ubuntu-24.04-arm
+            label: Ubuntu 24.04 ARM64
+          - runner: ubuntu-slim
+            label: Ubuntu Slim
+          - runner: windows-latest
+            label: Windows latest
+          - runner: macos-latest
+            label: macOS latest
+          - runner: macos-15-intel
+            label: macOS 15 Intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    steps:
+      - name: Collect comprehensive network diagnostics
+        shell: bash
+        env:
+          TARGET: https://zaanstad.progressiefnederland.nl/nieuws/
+          TARGET_ROOT: https://zaanstad.progressiefnederland.nl/
+          CONTROL: https://www.deorkaan.nl/
+          NEUTRAL: https://example.com/
+        run: |
+          set +e
+          mkdir -p diagnostics
+          OUT="diagnostics/report.txt"
+          exec > >(tee -a "$OUT") 2>&1
+
+          section() { printf '\n\n========== %s ==========\n' "$1"; }
+          section "Timestamp and runner identity"
+          date -u
+          uname -a
+          uname -m
+          echo "RUNNER_OS=$RUNNER_OS"
+          echo "RUNNER_ARCH=$RUNNER_ARCH"
+          echo "RUNNER_NAME=$RUNNER_NAME"
+          echo "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT"
+          echo "GITHUB_WORKFLOW=$GITHUB_WORKFLOW"
+          echo "GITHUB_RUN_ID=$GITHUB_RUN_ID"
+          echo "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+
+          section "Tool versions and capabilities"
+          (curl --version || true)
+          (openssl version -a || true)
+          (python3 --version || python --version || true)
+          (node --version || true)
+          (dig -v || true)
+          (traceroute --version || tracepath --version || true)
+
+          section "Outbound public IP and network ownership"
+          IP="$(curl -4fsS --connect-timeout 8 --max-time 15 https://api.ipify.org || true)"
+          echo "IPv4=$IP"
+          curl -4sS --connect-timeout 8 --max-time 15 "https://ip-info.com/json?ip=$IP" || true
+          echo
+          curl -4sS --connect-timeout 8 --max-time 15 https://ipinfo.io/json || true
+          echo
+          curl -4sS --connect-timeout 8 --max-time 15 https://ifconfig.co/json || true
+          echo
+
+          section "GitHub published Actions IP ranges (metadata only)"
+          curl -fsS --connect-timeout 8 --max-time 20 https://api.github.com/meta -o diagnostics/github-meta.json || true
+          if command -v python3 >/dev/null 2>&1; then
+            python3 - <<'PY'
+          import json
+          try:
+              d=json.load(open("diagnostics/github-meta.json"))
+              print("actions_ipv4_count", len(d.get("actions", [])))
+              print("actions_ipv6_count", len(d.get("actions_ipv6", [])))
+              print("actions_sample", d.get("actions", [])[:12])
+          except Exception as e: print("Could not parse GitHub metadata:", e)
+          PY
+          fi
+
+          section "DNS resolver configuration"
+          (cat /etc/resolv.conf || true)
+          (scutil --dns 2>/dev/null | head -100 || true)
+          (ipconfig /all 2>/dev/null | head -100 || true)
+
+          for HOST in zaanstad.progressiefnederland.nl www.deorkaan.nl brunhild.challenges.cloudflare.com challenges.cloudflare.com cloudflare.com tls.peet.ws; do
+            section "DNS: $HOST"
+            (getent ahosts "$HOST" || true)
+            (dig "$HOST" A +time=3 +tries=1 || true)
+            (dig "$HOST" AAAA +time=3 +tries=1 || true)
+            (dig @1.1.1.1 "$HOST" A +time=3 +tries=1 || true)
+            (dig @1.1.1.1 "$HOST" AAAA +time=3 +tries=1 || true)
+            (dig @8.8.8.8 "$HOST" A +time=3 +tries=1 || true)
+            (dig @8.8.8.8 "$HOST" AAAA +time=3 +tries=1 || true)
+            echo "--- DNS over HTTPS: Cloudflare JSON ---"
+            curl -fsS --connect-timeout 5 --max-time 12 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$HOST&type=A" || true
+            echo
+          done
+
+          section "TCP reachability and route diagnostics"
+          for HOST in zaanstad.progressiefnederland.nl www.deorkaan.nl; do
+            echo "--- $HOST port 443 ---"
+            (nc -vz -w 8 "$HOST" 443 || true)
+            (timeout 12 traceroute -m 12 -w 1 "$HOST" 2>&1 || timeout 12 tracepath "$HOST" 2>&1 || true)
+          done
+
+          tls_probe() {
+            HOST="$1"
+            section "TLS handshake and certificate: $HOST"
+            timeout 15 openssl s_client -connect "$HOST:443" -servername "$HOST" -showcerts </dev/null 2>&1 | tee "diagnostics/tls-$HOST.txt" | head -100
+          }
+          tls_probe zaanstad.progressiefnederland.nl
+          tls_probe www.deorkaan.nl
+          tls_probe cloudflare.com
+
+          curl_probe() {
+            LABEL="$1"
+            URL="$2"
+            shift 2
+            SAFE="$(echo "$LABEL" | tr ' /:' '---' | tr -cd '[:alnum:]_-')"
+            section "HTTP probe: $LABEL"
+            curl -sS -L --max-redirs 5 --connect-timeout 10 --max-time 35 "$@" \
+              -D "diagnostics/$SAFE.headers" -o "diagnostics/$SAFE.body" \
+              -w 'http_code=%{http_code}\nhttp_version=%{http_version}\nremote_ip=%{remote_ip}\nhttp_connect=%{http_connect}\nsize_download=%{size_download}\ntime_namelookup=%{time_namelookup}\ntime_connect=%{time_connect}\ntime_appconnect=%{time_appconnect}\ntime_starttransfer=%{time_starttransfer}\ntime_total=%{time_total}\nssl_verify_result=%{ssl_verify_result}\n' \
+              "$URL" || true
+            echo "--- Key response headers ---"
+            grep -iE '^(HTTP/|date:|server:|cf-mitigated:|cf-ray:|cf-cache-status:|server-timing:|location:|content-type:|content-length:|set-cookie:|alt-svc:|strict-transport-security:)' "diagnostics/$SAFE.headers" || true
+            echo "--- Body preview ---"
+            head -c 700 "diagnostics/$SAFE.body" 2>/dev/null || true
+            echo
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum "diagnostics/$SAFE.body" 2>/dev/null || true; else shasum -a 256 "diagnostics/$SAFE.body" 2>/dev/null || true; fi
+          }
+
+          section "HTTP protocol capability"
+          curl --help all 2>/dev/null | grep -E -- '--http[0-9]|--connect-to|--resolve' | head -30 || true
+          curl_probe "Target IPv4 HTTP1" "$TARGET" -4 --http1.1
+          curl_probe "Target IPv4 HTTP2" "$TARGET" -4 --http2
+          curl_probe "Target root IPv4 HTTP1" "$TARGET_ROOT" -4 --http1.1
+          curl_probe "Control IPv4 HTTP1" "$CONTROL" -4 --http1.1
+          curl_probe "Control IPv4 HTTP2" "$CONTROL" -4 --http2
+          curl_probe "Neutral IPv4 HTTP1" "$NEUTRAL" -4 --http1.1
+          curl_probe "Target IPv6 HTTP1" "$TARGET" -6 --http1.1
+          curl_probe "Control IPv6 HTTP1" "$CONTROL" -6 --http1.1
+
+          section "TLS and HTTP2 fingerprint at neutral diagnostic endpoint"
+          curl -fsS --connect-timeout 8 --max-time 20 https://tls.peet.ws/api/clean -o diagnostics/curl-tls-fingerprint.json || true
+          cat diagnostics/curl-tls-fingerprint.json 2>/dev/null || true
+
+          section "Common response body markers"
+          for F in diagnostics/*.body; do
+            [ -f "$F" ] || continue
+            echo "--- $F ---"
+            grep -Eio 'cloudflare|checking your browser|verify you are human|attention required|just a moment|security check|captcha|turnstile|access denied' "$F" | sort | uniq -c || true
+          done
+
+          section "Diagnostic completion"
+          date -u
+          echo "All probes are observational only. No challenge-solving, proxying, credential submission, or access-control bypass was attempted."
+
+      - name: Upload full diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-network-forensics-${{ matrix.label }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
+
+  browser-forensics:
+    name: Chromium browser diagnostics
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright Chromium
+        run: |
+          npm init -y
+          npm install --save-dev playwright
+          npx playwright install --with-deps chromium
+      - name: Observe browser behavior on target, control and neutral site
+        run: |
+          mkdir -p browser-diagnostics
+          cat > browser-diagnostics.cjs <<'EOF'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const targets = [
+            ['target', 'https://zaanstad.progressiefnederland.nl/nieuws/'],
+            ['target-root', 'https://zaanstad.progressiefnederland.nl/'],
+            ['control', 'https://www.deorkaan.nl/'],
+            ['neutral', 'https://example.com/']
+          ];
+          (async () => {
+            const browser = await chromium.launch({headless:true});
+            const all = [];
+            for (const [name,url] of targets) {
+              const context = await browser.newContext({locale:'nl-NL',timezoneId:'Europe/Amsterdam'});
+              const page = await context.newPage();
+              const item = {name,url,started:new Date().toISOString(),responses:[],consoleErrors:[],pageErrors:[],requestFailures:[],requests:[]};
+              page.on('request', r => item.requests.push({url:r.url(),method:r.method(),resourceType:r.resourceType()}));
+              page.on('response', r => {
+                const h=r.headers();
+                item.responses.push({url:r.url(),status:r.status(),server:h.server||null,cfMitigated:h['cf-mitigated']||null,cfRay:h['cf-ray']||null,contentType:h['content-type']||null});
+              });
+              page.on('console', m => {if(m.type()==='error') item.consoleErrors.push(m.text());});
+              page.on('pageerror', e => item.pageErrors.push(e.message));
+              page.on('requestfailed', r => item.requestFailures.push({url:r.url(),error:r.failure()?.errorText||'unknown'}));
+              try {
+                const response=await page.goto(url,{waitUntil:'domcontentloaded',timeout:45000});
+                item.navigationStatus=response?.status()??null;
+                item.finalUrl=page.url();
+                await page.waitForTimeout(10000);
+                item.title=await page.title();
+                item.bodyText=(await page.locator('body').innerText().catch(()=>'' )).slice(0,4000);
+                item.cookies=(await context.cookies()).map(c=>({name:c.name,domain:c.domain,httpOnly:c.httpOnly,secure:c.secure,sameSite:c.sameSite}));
+                await page.screenshot({path:`browser-diagnostics/${name}.png`,fullPage:true}).catch(()=>{});
+              } catch(e) {item.navigationError=e.message;item.finalUrl=page.url();item.bodyText=(await page.locator('body').innerText().catch(()=>'' )).slice(0,2000);}
+              item.finished=new Date().toISOString();
+              all.push(item);
+              console.log(JSON.stringify(item,null,2));
+              await context.close();
+            }
+            fs.writeFileSync('browser-diagnostics/browser-report.json',JSON.stringify(all,null,2));
+            await browser.close();
+          })().catch(e=>{console.error(e);process.exit(1);});
+          EOF
+          node browser-diagnostics.cjs
+      - name: Upload browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-browser-forensics
+          path: browser-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
