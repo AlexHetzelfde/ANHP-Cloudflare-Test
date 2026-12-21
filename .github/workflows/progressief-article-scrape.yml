@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   article-scrape:
-    name: Firefox discovery, pagination and article extraction
+    name: Firefox full listing pagination and clean article extraction
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout test repository
         uses: actions/checkout@v4
@@ -23,35 +23,30 @@ jobs:
           python3 -m pip install --upgrade pip playwright
           python3 -m playwright install --with-deps firefox
 
-      - name: Discover listings and extract articles
+      - name: Discover every listing page and extract article content
         shell: bash
         run: |
           mkdir -p article-scrape
           cat > article-scrape/scrape.py <<'PY'
           from playwright.sync_api import sync_playwright
-          from urllib.parse import urlparse, urlunparse, parse_qs
-          import json, re, time
+          from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
+          import json, re
 
           START_URL = "https://zaanstad.progressiefnederland.nl/nieuws/"
           ALLOWED_HOSTS = {"zaanstad.progressiefnederland.nl", "progressiefnederland.nl"}
-          MAX_LISTING_PAGES = 4
-          MAX_LOAD_MORE_CLICKS = 12
-          MAX_ARTICLES = 40
+          MAX_LISTING_PAGES = 10
+          MAX_LOAD_MORE_CLICKS = 20
+          MAX_ARTICLES = 100
 
-          def normalize_url(raw):
+          def normalize_article_url(raw):
               if not raw:
                   return None
               p = urlparse(raw)
               if p.scheme not in ("http", "https") or p.hostname not in ALLOWED_HOSTS:
                   return None
               path = re.sub(r"/+", "/", p.path or "/")
-              if path.rstrip("/") == "/nieuws":
+              if path.rstrip("/") == "/nieuws" or not path.startswith("/nieuws/"):
                   return None
-              if not path.startswith("/nieuws/"):
-                  return None
-              if path.rstrip("/") in ("/nieuws",):
-                  return None
-              # Keep article paths, but remove fragments and tracking parameters.
               return urlunparse((p.scheme, p.netloc.lower(), path.rstrip("/") + "/", "", "", ""))
 
           def snapshot(page):
@@ -60,31 +55,44 @@ jobs:
                 const anchors = [...root.querySelectorAll('a[href]')].map(a => ({
                   text: (a.innerText || a.getAttribute('aria-label') || '').trim(),
                   href: a.href,
-                  context: (a.closest('article,li,[class*="card"],[class*="post"],[class*="news"]')?.innerText || a.parentElement?.parentElement?.innerText || '').trim().slice(0, 1200)
+                  context: (a.closest('article,li,[class*="card"],[class*="post"],[class*="news"]')?.innerText || a.parentElement?.parentElement?.innerText || '').trim().slice(0, 1400)
                 }));
                 return {
                   title: document.title,
                   url: location.href,
                   headings: [...root.querySelectorAll('h1,h2,h3,h4')].map(h => h.innerText.trim()).filter(Boolean),
                   text_chars: (root.innerText || '').length,
-                  anchors,
-                  buttons: [...root.querySelectorAll('button,[role="button"],a')].map(b => ({
-                    text: (b.innerText || b.getAttribute('aria-label') || '').trim(),
-                    disabled: !!b.disabled
-                  })).filter(x => /meer laden|volgende|next/i.test(x.text))
+                  anchors
                 };
               }""")
 
-          def article_candidate(a):
-              u = normalize_url(a.get("href"))
-              if not u:
+          def candidate_from_anchor(anchor):
+              url = normalize_article_url(anchor.get("href"))
+              if not url:
                   return None
-              label = re.sub(r"\s+", " ", (a.get("text") or a.get("context") or "")).strip()
-              if not label or len(label) < 8:
+              label = re.sub(r"\\s+", " ", (anchor.get("text") or anchor.get("context") or "")).strip()
+              if len(label) < 8 or re.search(r"toon filters|verberg filters|meer laden|lees op progressiefnederland", label, re.I):
                   return None
-              if re.search(r"toon filters|verberg filters|meer laden|lees op progressiefnederland", label, re.I):
+              return {"url": url, "listing_label": label[:300], "listing_context": anchor.get("context", "")[:1400]}
+
+          def next_listing_url(anchors, current_page):
+              choices = []
+              for a in anchors:
+                  p = urlparse(a.get("href", ""))
+                  if p.hostname not in ALLOWED_HOSTS or p.path.rstrip("/") != "/nieuws":
+                      continue
+                  values = parse_qs(p.query).get("next-page", [])
+                  for value in values:
+                      try:
+                          number = int(value)
+                      except (TypeError, ValueError):
+                          continue
+                      if number > current_page:
+                          clean_query = urlencode({"next-page": number})
+                          choices.append((number, urlunparse((p.scheme, p.netloc, "/nieuws/", "", clean_query, ""))))
+              if not choices:
                   return None
-              return {"url": u, "link_text": label[:300], "context": a.get("context", "")[:1200]}
+              return sorted(choices, key=lambda x: x[0])[0]
 
           with sync_playwright() as p:
               browser = p.firefox.launch(headless=True)
@@ -93,6 +101,7 @@ jobs:
               listing_pages = []
               candidates = {}
               current_url = START_URL
+              current_page_number = 1
               visited_listing_urls = set()
 
               for page_number in range(1, MAX_LISTING_PAGES + 1):
@@ -100,22 +109,21 @@ jobs:
                       break
                   visited_listing_urls.add(current_url)
                   response = page.goto(current_url, wait_until="domcontentloaded", timeout=60000)
-                  page.wait_for_timeout(3000)
+                  page.wait_for_timeout(2500)
                   first = snapshot(page)
                   page_record = {
                       "page_number": page_number,
                       "requested_url": current_url,
                       "http_status": response.status if response else None,
-                      "initial": first,
+                      "initial": {"title": first["title"], "url": first["url"], "text_chars": first["text_chars"], "headings_count": len(first["headings"])},
                       "load_more_clicks": [],
                   }
 
-                  # Expand the listing before collecting article links. Stop if no new content appears.
                   previous_chars = first["text_chars"]
                   for click_number in range(1, MAX_LOAD_MORE_CLICKS + 1):
                       controls = page.get_by_text(re.compile(r"meer laden", re.I))
                       visible = None
-                      for i in range(min(controls.count(), 5)):
+                      for i in range(min(controls.count(), 8)):
                           try:
                               if controls.nth(i).is_visible():
                                   visible = controls.nth(i)
@@ -125,8 +133,8 @@ jobs:
                       if visible is None:
                           break
                       try:
-                          visible.click(timeout=7000)
-                          page.wait_for_timeout(2200)
+                          visible.click(timeout=8000)
+                          page.wait_for_timeout(1800)
                           after = snapshot(page)
                           page_record["load_more_clicks"].append({
                               "click": click_number,
@@ -140,24 +148,26 @@ jobs:
                           page_record["load_more_error"] = repr(e)
                           break
 
-                  final_snapshot = snapshot(page)
-                  page_record["final"] = final_snapshot
+                  final = snapshot(page)
+                  page_record["final"] = {
+                      "title": final["title"], "url": final["url"],
+                      "text_chars": final["text_chars"],
+                      "headings": final["headings"],
+                      "anchor_count": len(final["anchors"])
+                  }
                   listing_pages.append(page_record)
 
-                  for anchor in final_snapshot["anchors"]:
-                      item = article_candidate(anchor)
+                  for anchor in final["anchors"]:
+                      item = candidate_from_anchor(anchor)
                       if item:
                           candidates.setdefault(item["url"], item)
 
-                  # Follow an explicit next-page link, if the listing exposes one.
-                  next_urls = []
-                  for anchor in final_snapshot["anchors"]:
-                      href = anchor.get("href", "")
-                      if urlparse(href).hostname in ALLOWED_HOSTS and re.search(r"[?&]next-page=", href):
-                          next_urls.append(href)
-                  if not next_urls:
+                  next_item = next_listing_url(final["anchors"], current_page_number)
+                  if not next_item:
+                      page_record["next_page"] = None
                       break
-                  current_url = next_urls[0]
+                  current_page_number, current_url = next_item
+                  page_record["next_page"] = {"number": current_page_number, "url": current_url}
 
               article_pages = []
               for item in list(candidates.values())[:MAX_ARTICLES]:
@@ -165,12 +175,12 @@ jobs:
                   result = dict(item)
                   try:
                       response = detail.goto(item["url"], wait_until="domcontentloaded", timeout=60000)
-                      detail.wait_for_timeout(1800)
+                      detail.wait_for_timeout(1400)
                       extracted = detail.evaluate("""() => {
+                        const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
                         const selectors = [
-                          'article .entry-content', 'article .post-content',
-                          'article [itemprop="articleBody"]', 'article',
-                          'main article', 'main'
+                          '[itemprop="articleBody"]', '.entry-content', '.post-content',
+                          '.article-content', 'article', 'main'
                         ];
                         let node = null;
                         for (const selector of selectors) {
@@ -180,15 +190,25 @@ jobs:
                           }
                         }
                         node = node || document.body;
-                        const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                        const paragraphs = [...node.querySelectorAll('p')]
+                          .map(p => clean(p.innerText))
+                          .filter(t => t.length > 35);
+                        const uniqueParagraphs = [...new Set(paragraphs)];
+                        const bodyText = uniqueParagraphs.join('\\n\\n');
+                        const h1 = [...document.querySelectorAll('h1')].map(x => clean(x.innerText)).filter(Boolean);
+                        const title = document.title || '';
+                        const notFound = /pagina niet gevonden|page not found|404|niet gevonden/i.test(title + ' ' + h1.join(' '));
                         return {
-                          page_title: document.title,
+                          page_title: title,
                           final_url: location.href,
                           canonical: document.querySelector('link[rel="canonical"]')?.href || null,
-                          h1: [...document.querySelectorAll('h1')].map(x => clean(x.innerText)).filter(Boolean),
-                          article_text: (node.innerText || '').trim().slice(0, 20000),
-                          text_chars: (node.innerText || '').trim().length,
-                          date_candidates: [...document.querySelectorAll('time,[class*="date"],[class*="datum"]')].map(x => clean(x.innerText || x.getAttribute('datetime'))).filter(Boolean).slice(0, 10)
+                          h1,
+                          article_text: bodyText || clean(node.innerText),
+                          text_chars: (bodyText || clean(node.innerText)).length,
+                          paragraph_count: uniqueParagraphs.length,
+                          date_candidates: [...document.querySelectorAll('time,[class*="date"],[class*="datum"]')]
+                            .map(x => clean(x.innerText || x.getAttribute('datetime'))).filter(Boolean).slice(0, 10),
+                          not_found_page: notFound
                         };
                       }""")
                       result.update(extracted)
@@ -198,32 +218,43 @@ jobs:
                   article_pages.append(result)
                   detail.close()
 
-              successful = [x for x in article_pages
-                            if x.get("http_status") == 200 and x.get("text_chars", 0) >= 500]
+              valid_articles = [
+                  x for x in article_pages
+                  if x.get("http_status") == 200
+                  and not x.get("not_found_page", False)
+                  and bool(x.get("h1"))
+                  and x.get("text_chars", 0) >= 500
+                  and x.get("paragraph_count", 0) >= 2
+              ]
               output = {
                   "start_url": START_URL,
+                  "listing_pages_visited": len(listing_pages),
                   "listing_pages": listing_pages,
                   "unique_article_candidates": len(candidates),
                   "articles_attempted": len(article_pages),
-                  "articles_with_http_200_and_500plus_chars": len(successful),
+                  "valid_articles": len(valid_articles),
+                  "invalid_or_failed_articles": len(article_pages) - len(valid_articles),
                   "article_pages": article_pages,
               }
               with open("article-scrape/result.json", "w", encoding="utf-8") as f:
                   json.dump(output, f, ensure_ascii=False, indent=2)
 
               print("Listing pages visited:", len(listing_pages))
+              for lp in listing_pages:
+                  print("LISTING:", lp["page_number"], lp["http_status"], lp["requested_url"], "->", lp.get("next_page"))
+                  print("  headings:", len(lp["final"]["headings"]), "load-more clicks:", len(lp["load_more_clicks"]))
               print("Unique article candidates:", len(candidates))
               print("Article pages attempted:", len(article_pages))
-              print("Articles with HTTP 200 and >=500 text chars:", len(successful))
+              print("Valid article pages (200, h1, >=500 chars, >=2 paragraphs):", len(valid_articles))
+              print("Invalid/failed article pages:", len(article_pages) - len(valid_articles))
               for x in article_pages:
-                  print("ARTICLE:", x.get("http_status"), x.get("text_chars"), x.get("page_title"), x.get("final_url") or x["url"])
+                  print("ARTICLE:", x.get("http_status"), x.get("text_chars"), x.get("paragraph_count"), x.get("page_title"), x.get("final_url") or x["url"])
               browser.close()
 
-              # A successful workflow must prove at least one real article was extracted.
-              if not listing_pages or listing_pages[0].get("http_status") != 200:
-                  raise SystemExit("FAIL: listing page did not return HTTP 200")
-              if not successful:
-                  raise SystemExit("FAIL: no article detail page returned HTTP 200 with substantial text")
+              if not listing_pages or listing_pages[0].get("http_status") not in (200, 304):
+                  raise SystemExit("FAIL: listing page did not return HTTP 200/304")
+              if not valid_articles:
+                  raise SystemExit("FAIL: no valid article detail page was extracted")
           PY
           python3 article-scrape/scrape.py
 
