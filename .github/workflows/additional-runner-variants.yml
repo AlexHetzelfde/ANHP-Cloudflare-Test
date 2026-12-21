@@ -1,0 +1,69 @@
+name: Additional GitHub runner variants
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/additional-runner-variants.yml"
+
+jobs:
+  probe:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            label: Ubuntu 24.04 ARM64
+          - runner: ubuntu-slim
+            label: Ubuntu Slim
+          - runner: macos-15-intel
+            label: macOS 15 Intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - name: Identify runner, network and TLS profile
+        shell: bash
+        run: |
+          echo "=== Runner identity ==="
+          uname -a
+          echo "=== Architecture ==="
+          uname -m
+          echo "=== Curl version ==="
+          curl --version
+          echo "=== Outbound IP ==="
+          IP="$(curl -fsS --max-time 15 https://api.ipify.org || true)"
+          echo "$IP"
+          if [ -n "$IP" ]; then
+            echo "=== Network ownership ==="
+            curl -fsS --max-time 15 "https://ip-info.com/json?ip=$IP" || true
+          fi
+          echo
+          echo "=== TLS / HTTP2 fingerprint (diagnostic endpoint only) ==="
+          curl -fsS --max-time 20 https://tls.peet.ws/api/clean || true
+          echo
+
+      - name: Test target and control over IPv4 and IPv6
+        shell: bash
+        run: |
+          TARGET="https://zaanstad.progressiefnederland.nl/nieuws/"
+          CONTROL="https://www.deorkaan.nl/"
+          probe() {
+            LABEL="$1"
+            URL="$2"
+            shift 2
+            echo
+            echo "===== $LABEL ====="
+            curl -sS -L --max-redirs 4 --connect-timeout 10 --max-time 25 "$@" \
+              -o /tmp/probe-body -D /tmp/probe-headers \
+              -w "http_code=%{http_code}\nhttp_version=%{http_version}\nremote_ip=%{remote_ip}\ntime_total=%{time_total}\n" \
+              "$URL" || true
+            grep -iE '^(HTTP/|server:|cf-mitigated:|cf-ray:|location:)' /tmp/probe-headers || true
+            head -c 220 /tmp/probe-body 2>/dev/null || true
+            echo
+          }
+          probe "Target IPv4 HTTP/1.1" "$TARGET" -4 --http1.1
+          probe "Target IPv4 HTTP/2" "$TARGET" -4 --http2
+          probe "Control IPv4 HTTP/1.1" "$CONTROL" -4 --http1.1
+          probe "Target IPv6 HTTP/1.1" "$TARGET" -6 --http1.1
+          probe "Control IPv6 HTTP/1.1" "$CONTROL" -6 --http1.1
