@@ -1,0 +1,73 @@
+name: IPv6 direct connection check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/ipv6-direct-connect-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check IPv6 reachability to Cloudflare challenge hostname
+        shell: bash
+        run: |
+          set +e
+          mkdir -p ipv6-check
+          exec > >(tee ipv6-check/report.txt) 2>&1
+          date -u
+          uname -a
+          echo "=== IPv6 public egress ==="
+          curl -6fsS --connect-timeout 6 --max-time 10 https://api64.ipify.org 2>&1 || true
+          echo
+          echo "=== DNS A / AAAA ==="
+          for type in A AAAA; do
+            echo "-- brunhild $type"
+            curl -fsS --max-time 10 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=brunhild.challenges.cloudflare.com&type=$type" || true
+            echo
+          done
+          echo "=== Direct TCP/TLS to each AAAA address ==="
+          python3 - <<'PY'
+          import json, socket, ssl, urllib.request
+          host="brunhild.challenges.cloudflare.com"
+          req=urllib.request.Request(
+              "https://cloudflare-dns.com/dns-query?name="+host+"&type=AAAA",
+              headers={"accept":"application/dns-json"})
+          with urllib.request.urlopen(req,timeout=10) as r:
+              data=json.load(r)
+          addresses=[x["data"] for x in data.get("Answer",[]) if x.get("type")==28]
+          print("AAAA addresses:",addresses)
+          for addr in addresses:
+              print("\nAddress:",addr)
+              s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+              s.settimeout(8)
+              try:
+                  s.connect((addr,443,0,0))
+                  print("TCP CONNECTED")
+                  with ssl.create_default_context().wrap_socket(s,server_hostname=host) as tls:
+                      print("TLS CONNECTED",tls.version(),tls.cipher())
+              except Exception as e:
+                  print("CONNECT FAILED",type(e).__name__,str(e))
+              finally:
+                  s.close()
+          print("\nSystem resolver:")
+          try:
+              print(sorted(set((x[0].name,x[4][0]) for x in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM))))
+          except Exception as e:
+              print(type(e).__name__,str(e))
+          PY
+          echo
+          echo "=== General IPv6 HTTPS control ==="
+          curl -6 -v --connect-timeout 6 --max-time 10 https://www.cloudflare.com/ -o /dev/null 2>&1 | tail -35 || true
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipv6-direct-connection-check
+          path: ipv6-check/
+          retention-days: 14
