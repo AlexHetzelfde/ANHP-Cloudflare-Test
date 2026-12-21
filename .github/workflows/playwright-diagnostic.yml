@@ -1,0 +1,139 @@
+name: ANHP Playwright browser diagnostic
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/playwright-diagnostic.yml"
+
+jobs:
+  browser-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Playwright and Chromium
+        run: |
+          npm init -y
+          npm install --save-dev playwright
+          npx playwright install --with-deps chromium
+
+      - name: Test sites in Chromium
+        run: |
+          mkdir -p results
+          cat > browser-test.cjs <<'EOF'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+
+          const targets = [
+            { name: 'Progressief Nederland', url: 'https://zaanstad.progressiefnederland.nl/nieuws/' },
+            { name: 'De Orkaan control', url: 'https://www.deorkaan.nl/' }
+          ];
+
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            const results = [];
+
+            for (const target of targets) {
+              const context = await browser.newContext({
+                viewport: { width: 1365, height: 900 },
+                locale: 'nl-NL',
+                timezoneId: 'Europe/Amsterdam'
+              });
+              const page = await context.newPage();
+              const entry = {
+                name: target.name,
+                url: target.url,
+                startedAt: new Date().toISOString(),
+                responses: [],
+                consoleErrors: [],
+                pageErrors: [],
+                requestFailures: []
+              };
+
+              page.on('response', response => {
+                if (response.url().startsWith(target.url) ||
+                    response.url().includes('progressiefnederland.nl') ||
+                    response.url().includes('deorkaan.nl')) {
+                  entry.responses.push({
+                    url: response.url(),
+                    status: response.status(),
+                    headers: {
+                      server: response.headers()['server'] || null,
+                      cfMitigated: response.headers()['cf-mitigated'] || null,
+                      cfRay: response.headers()['cf-ray'] || null
+                    }
+                  });
+                }
+              });
+              page.on('console', message => {
+                if (message.type() === 'error') entry.consoleErrors.push(message.text());
+              });
+              page.on('pageerror', error => entry.pageErrors.push(error.message));
+              page.on('requestfailed', request => {
+                entry.requestFailures.push({
+                  url: request.url(),
+                  error: request.failure()?.errorText || 'unknown'
+                });
+              });
+
+              try {
+                const response = await page.goto(target.url, {
+                  waitUntil: 'domcontentloaded',
+                  timeout: 60000
+                });
+                entry.navigationStatus = response ? response.status() : null;
+                entry.finalUrl = page.url();
+                await page.waitForTimeout(12000);
+                entry.title = await page.title();
+                entry.bodyText = (await page.locator('body').innerText().catch(() => '')).slice(0, 2500);
+                entry.cookies = (await context.cookies()).map(cookie => ({
+                  name: cookie.name,
+                  domain: cookie.domain,
+                  sameSite: cookie.sameSite
+                }));
+                entry.challengeIndicators = {
+                  cfMitigatedResponse: entry.responses.some(r => r.headers.cfMitigated),
+                  challengeText: /checking your browser|verify you are human|attention required|just a moment|cloudflare/i.test(entry.bodyText || ''),
+                  turnstileFrame: await page.locator('iframe[src*="challenges.cloudflare.com"]').count().catch(() => 0)
+                };
+                await page.screenshot({ path: `results/${target.name.replace(/[^a-z0-9]/gi, '-').toLowerCase()}.png`, fullPage: true }).catch(() => {});
+              } catch (error) {
+                entry.navigationError = error.message;
+                entry.finalUrl = page.url();
+                entry.title = await page.title().catch(() => '');
+                entry.bodyText = (await page.locator('body').innerText().catch(() => '')).slice(0, 2500);
+                await page.screenshot({ path: `results/${target.name.replace(/[^a-z0-9]/gi, '-').toLowerCase()}.png`, fullPage: true }).catch(() => {});
+              }
+
+              entry.finishedAt = new Date().toISOString();
+              results.push(entry);
+              console.log('\n===== ' + target.name + ' =====');
+              console.log(JSON.stringify(entry, null, 2));
+              await context.close();
+            }
+
+            fs.writeFileSync('results/playwright-results.json', JSON.stringify(results, null, 2));
+            await browser.close();
+          })().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          EOF
+          node browser-test.cjs
+
+      - name: Upload browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-cloudflare-diagnostics
+          path: results/
+          if-no-files-found: warn
+          retention-days: 7
