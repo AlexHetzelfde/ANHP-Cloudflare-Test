@@ -29,8 +29,13 @@ jobs:
           uname -a || true
           echo "=== Curl build ==="
           curl --version
-          echo "=== Public egress IP and ASN/provider metadata ==="
-          curl -fsS --max-time 15 https://ipinfo.io/json || true
+          echo "=== Public egress IP ==="
+          EGRESS_IP="$(curl -fsS --max-time 15 https://api.ipify.org || true)"
+          echo "$EGRESS_IP"
+          echo "=== ASN / network ownership metadata ==="
+          if [ -n "$EGRESS_IP" ]; then
+            curl -fsS --max-time 15 "https://ip-info.com/json?ip=$EGRESS_IP" || true
+          fi
           echo
           echo "=== Observed TLS and HTTP/2 fingerprints of curl ==="
           curl -fsS --max-time 20 https://tls.peet.ws/api/clean || true
