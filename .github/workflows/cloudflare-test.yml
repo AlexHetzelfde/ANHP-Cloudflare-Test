@@ -1,0 +1,70 @@
+
+name: ANHP Cloudflare diagnostic
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Show environment
+        run: |
+          echo "=== GitHub runner ==="
+          date -u
+          uname -a
+          curl --version
+
+      - name: Test websites
+        shell: bash
+        run: |
+          test_url() {
+            local name="$1"
+            local url="$2"
+            local protocol="$3"
+            local headers="/tmp/headers.txt"
+            local body="/tmp/body.txt"
+
+            echo ""
+            echo "========================================"
+            echo "Website: $name"
+            echo "Protocol: $protocol"
+            echo "URL: $url"
+            echo "========================================"
+
+            if [ "$protocol" = "HTTP/1.1" ]; then
+              protocol_arg="--http1.1"
+            else
+              protocol_arg="--http2"
+            fi
+
+            curl -sS -L \
+              "$protocol_arg" \
+              --max-time 40 \
+              -D "$headers" \
+              -o "$body" \
+              -w '\nHTTP status: %{http_code}\nNegotiated HTTP version: %{http_version}\nRemote IP: %{remote_ip}\nTotal time: %{time_total}s\n' \
+              "$url" || echo "Curl exit code: $?"
+
+            echo ""
+            echo "--- Relevant response headers ---"
+            grep -iE '^(HTTP/|server:|cf-ray:|cf-mitigated:|cf-cache-status:|content-type:|location:)' "$headers" || true
+
+            echo ""
+            echo "--- First 350 characters of response ---"
+            head -c 350 "$body" 2>/dev/null || true
+            echo ""
+          }
+
+          test_url "Progressief Nederland Zaanstad" \
+            "https://zaanstad.progressiefnederland.nl/nieuws/" "HTTP/1.1"
+
+          test_url "Progressief Nederland Zaanstad" \
+            "https://zaanstad.progressiefnederland.nl/nieuws/" "HTTP/2"
+
+          test_url "De Orkaan" \
+            "https://www.deorkaan.nl/" "HTTP/1.1"
+
+          test_url "De Orkaan" \
+            "https://www.deorkaan.nl/" "HTTP/2"
