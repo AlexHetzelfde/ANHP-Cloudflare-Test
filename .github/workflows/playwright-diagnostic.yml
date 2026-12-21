@@ -73,6 +73,22 @@ jobs:
 
           (async () => {
             const browser = await chromium.launch({ headless: true });
+            // Observe Chromium's TLS/HTTP2 fingerprint against a neutral diagnostic endpoint.
+            // Measurement only: do not alter the fingerprint or interact with the target challenge.
+            try {
+              const fingerprintContext = await browser.newContext();
+              const fingerprintPage = await fingerprintContext.newPage();
+              const fingerprintResponse = await fingerprintPage.goto('https://tls.peet.ws/api/clean', {
+                waitUntil: 'domcontentloaded',
+                timeout: 30000
+              });
+              console.log('===== Chromium TLS/HTTP2 fingerprint (neutral endpoint) =====');
+              console.log('HTTP status:', fingerprintResponse ? fingerprintResponse.status() : null);
+              console.log((await fingerprintPage.locator('body').innerText()).slice(0, 5000));
+              await fingerprintContext.close();
+            } catch (error) {
+              console.log('Chromium fingerprint observation failed:', error.message);
+            }
             const results = [];
 
             for (const target of targets) {
