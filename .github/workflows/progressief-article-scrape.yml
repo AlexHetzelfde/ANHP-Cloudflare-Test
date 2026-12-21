@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   article-scrape:
-    name: Firefox article discovery and extraction
+    name: Firefox discovery, pagination and article extraction
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout test repository
         uses: actions/checkout@v4
@@ -23,112 +23,207 @@ jobs:
           python3 -m pip install --upgrade pip playwright
           python3 -m playwright install --with-deps firefox
 
-      - name: Discover article links and extract article pages
+      - name: Discover listings and extract articles
         shell: bash
         run: |
           mkdir -p article-scrape
           cat > article-scrape/scrape.py <<'PY'
           from playwright.sync_api import sync_playwright
-          from urllib.parse import urljoin, urlparse
+          from urllib.parse import urlparse, urlunparse, parse_qs
           import json, re, time
 
-          LIST_URL = "https://zaanstad.progressiefnederland.nl/nieuws/"
-          HOST = "zaanstad.progressiefnederland.nl"
+          START_URL = "https://zaanstad.progressiefnederland.nl/nieuws/"
+          ALLOWED_HOSTS = {"zaanstad.progressiefnederland.nl", "progressiefnederland.nl"}
+          MAX_LISTING_PAGES = 4
+          MAX_LOAD_MORE_CLICKS = 12
+          MAX_ARTICLES = 40
 
-          def page_data(page):
+          def normalize_url(raw):
+              if not raw:
+                  return None
+              p = urlparse(raw)
+              if p.scheme not in ("http", "https") or p.hostname not in ALLOWED_HOSTS:
+                  return None
+              path = re.sub(r"/+", "/", p.path or "/")
+              if path.rstrip("/") == "/nieuws":
+                  return None
+              if not path.startswith("/nieuws/"):
+                  return None
+              if path.rstrip("/") in ("/nieuws",):
+                  return None
+              # Keep article paths, but remove fragments and tracking parameters.
+              return urlunparse((p.scheme, p.netloc.lower(), path.rstrip("/") + "/", "", "", ""))
+
+          def snapshot(page):
               return page.evaluate("""() => {
-                const main = document.querySelector('main') || document.body;
-                const anchors = [...main.querySelectorAll('a[href]')].map(a => ({
+                const root = document.querySelector('main') || document.body;
+                const anchors = [...root.querySelectorAll('a[href]')].map(a => ({
                   text: (a.innerText || a.getAttribute('aria-label') || '').trim(),
                   href: a.href,
-                  html: a.outerHTML.slice(0, 1000),
-                  parent: a.parentElement?.parentElement?.outerHTML?.slice(0, 2500) || ''
-                }));
-                const buttons = [...main.querySelectorAll('button,[role=button]')].map(b => ({
-                  text: (b.innerText || b.getAttribute('aria-label') || '').trim(),
-                  html: b.outerHTML.slice(0, 1000)
+                  context: (a.closest('article,li,[class*="card"],[class*="post"],[class*="news"]')?.innerText || a.parentElement?.parentElement?.innerText || '').trim().slice(0, 1200)
                 }));
                 return {
                   title: document.title,
                   url: location.href,
-                  text: main.innerText || '',
-                  headings: [...main.querySelectorAll('h1,h2,h3')].map(h => h.innerText.trim()).filter(Boolean),
-                  anchors, buttons
+                  headings: [...root.querySelectorAll('h1,h2,h3,h4')].map(h => h.innerText.trim()).filter(Boolean),
+                  text_chars: (root.innerText || '').length,
+                  anchors,
+                  buttons: [...root.querySelectorAll('button,[role="button"],a')].map(b => ({
+                    text: (b.innerText || b.getAttribute('aria-label') || '').trim(),
+                    disabled: !!b.disabled
+                  })).filter(x => /meer laden|volgende|next/i.test(x.text))
                 };
               }""")
 
+          def article_candidate(a):
+              u = normalize_url(a.get("href"))
+              if not u:
+                  return None
+              label = re.sub(r"\s+", " ", (a.get("text") or a.get("context") or "")).strip()
+              if not label or len(label) < 8:
+                  return None
+              if re.search(r"toon filters|verberg filters|meer laden|lees op progressiefnederland", label, re.I):
+                  return None
+              return {"url": u, "link_text": label[:300], "context": a.get("context", "")[:1200]}
+
           with sync_playwright() as p:
-            browser = p.firefox.launch(headless=True)
-            context = browser.new_context(locale="nl-NL", timezone_id="Europe/Amsterdam")
-            page = context.new_page()
-            response = page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(5000)
-            listing = page_data(page)
-            listing['http_status'] = response.status if response else None
+              browser = p.firefox.launch(headless=True)
+              context = browser.new_context(locale="nl-NL", timezone_id="Europe/Amsterdam")
+              page = context.new_page()
+              listing_pages = []
+              candidates = {}
+              current_url = START_URL
+              visited_listing_urls = set()
 
-            # Capture article-card links before attempting the site's "Meer laden" control.
-            same_host = [a for a in listing['anchors']
-                         if urlparse(a['href']).hostname == HOST]
-            article_candidates = [a for a in same_host
-                if a['text'] and not any(x in a['href'] for x in
-                    ['/standpunten/', '/onze-mensen/', '/doe-mee/', '/onze-afdeling/', '/agenda/', '/contact/', '/doneren/'])]
-            listing['same_host_anchor_count'] = len(same_host)
-            listing['article_link_candidates'] = article_candidates
+              for page_number in range(1, MAX_LISTING_PAGES + 1):
+                  if current_url in visited_listing_urls:
+                      break
+                  visited_listing_urls.add(current_url)
+                  response = page.goto(current_url, wait_until="domcontentloaded", timeout=60000)
+                  page.wait_for_timeout(3000)
+                  first = snapshot(page)
+                  page_record = {
+                      "page_number": page_number,
+                      "requested_url": current_url,
+                      "http_status": response.status if response else None,
+                      "initial": first,
+                      "load_more_clicks": [],
+                  }
 
-            # Click the visible "Meer laden" control, if present, and record whether more cards appear.
-            before_headings = listing['headings']
-            load_more = page.get_by_text(re.compile("meer laden", re.I)).first
-            if load_more.count():
-              try:
-                load_more.click(timeout=8000)
-                page.wait_for_timeout(4000)
-                listing['after_load_more'] = page_data(page)
-              except Exception as e:
-                listing['load_more_error'] = repr(e)
+                  # Expand the listing before collecting article links. Stop if no new content appears.
+                  previous_chars = first["text_chars"]
+                  for click_number in range(1, MAX_LOAD_MORE_CLICKS + 1):
+                      controls = page.get_by_text(re.compile(r"meer laden", re.I))
+                      visible = None
+                      for i in range(min(controls.count(), 5)):
+                          try:
+                              if controls.nth(i).is_visible():
+                                  visible = controls.nth(i)
+                                  break
+                          except Exception:
+                              pass
+                      if visible is None:
+                          break
+                      try:
+                          visible.click(timeout=7000)
+                          page.wait_for_timeout(2200)
+                          after = snapshot(page)
+                          page_record["load_more_clicks"].append({
+                              "click": click_number,
+                              "text_chars": after["text_chars"],
+                              "headings_count": len(after["headings"])
+                          })
+                          if after["text_chars"] <= previous_chars:
+                              break
+                          previous_chars = after["text_chars"]
+                      except Exception as e:
+                          page_record["load_more_error"] = repr(e)
+                          break
 
-            # Open each distinct same-site article-like link and extract readable article content.
-            detail_results = []
-            seen = set()
-            candidates = []
-            for a in article_candidates:
-              href = a['href'].split('#')[0]
-              if href not in seen and urlparse(href).hostname == HOST:
-                seen.add(href)
-                candidates.append(a)
-            for a in candidates[:12]:
-              detail = context.new_page()
-              item = {'link_text': a['text'], 'requested_url': a['href']}
-              try:
-                r = detail.goto(a['href'], wait_until='domcontentloaded', timeout=45000)
-                detail.wait_for_timeout(2500)
-                item.update(detail.evaluate("""() => {
-                  const article = document.querySelector('article') || document.querySelector('main') || document.body;
-                  return {
-                    title: document.title,
-                    final_url: location.href,
-                    h1: [...document.querySelectorAll('h1')].map(x => x.innerText.trim()),
-                    text: (article.innerText || '').slice(0, 12000),
-                    text_chars: (article.innerText || '').length,
-                    canonical: document.querySelector('link[rel=canonical]')?.href || null
-                  };
-                }"""))
-                item['http_status'] = r.status if r else None
-              except Exception as e:
-                item['error'] = repr(e)
-              detail_results.append(item)
-              detail.close()
+                  final_snapshot = snapshot(page)
+                  page_record["final"] = final_snapshot
+                  listing_pages.append(page_record)
 
-            output = {'listing': listing, 'article_pages': detail_results}
-            with open('article-scrape/result.json', 'w', encoding='utf-8') as f:
-              json.dump(output, f, ensure_ascii=False, indent=2)
-            print('Listing status:', listing['http_status'])
-            print('Listing headings:', len(listing['headings']))
-            print('Same-host links:', len(same_host))
-            print('Article candidates:', len(article_candidates))
-            print('Article detail pages:', len(detail_results))
-            for x in detail_results:
-              print('ARTICLE:', x.get('http_status'), x.get('title'), x.get('text_chars'), x.get('final_url'))
-            browser.close()
+                  for anchor in final_snapshot["anchors"]:
+                      item = article_candidate(anchor)
+                      if item:
+                          candidates.setdefault(item["url"], item)
+
+                  # Follow an explicit next-page link, if the listing exposes one.
+                  next_urls = []
+                  for anchor in final_snapshot["anchors"]:
+                      href = anchor.get("href", "")
+                      if urlparse(href).hostname in ALLOWED_HOSTS and re.search(r"[?&]next-page=", href):
+                          next_urls.append(href)
+                  if not next_urls:
+                      break
+                  current_url = next_urls[0]
+
+              article_pages = []
+              for item in list(candidates.values())[:MAX_ARTICLES]:
+                  detail = context.new_page()
+                  result = dict(item)
+                  try:
+                      response = detail.goto(item["url"], wait_until="domcontentloaded", timeout=60000)
+                      detail.wait_for_timeout(1800)
+                      extracted = detail.evaluate("""() => {
+                        const selectors = [
+                          'article .entry-content', 'article .post-content',
+                          'article [itemprop="articleBody"]', 'article',
+                          'main article', 'main'
+                        ];
+                        let node = null;
+                        for (const selector of selectors) {
+                          const candidate = document.querySelector(selector);
+                          if (candidate && (candidate.innerText || '').trim().length > 250) {
+                            node = candidate; break;
+                          }
+                        }
+                        node = node || document.body;
+                        const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                        return {
+                          page_title: document.title,
+                          final_url: location.href,
+                          canonical: document.querySelector('link[rel="canonical"]')?.href || null,
+                          h1: [...document.querySelectorAll('h1')].map(x => clean(x.innerText)).filter(Boolean),
+                          article_text: (node.innerText || '').trim().slice(0, 20000),
+                          text_chars: (node.innerText || '').trim().length,
+                          date_candidates: [...document.querySelectorAll('time,[class*="date"],[class*="datum"]')].map(x => clean(x.innerText || x.getAttribute('datetime'))).filter(Boolean).slice(0, 10)
+                        };
+                      }""")
+                      result.update(extracted)
+                      result["http_status"] = response.status if response else None
+                  except Exception as e:
+                      result["error"] = repr(e)
+                  article_pages.append(result)
+                  detail.close()
+
+              successful = [x for x in article_pages
+                            if x.get("http_status") == 200 and x.get("text_chars", 0) >= 500]
+              output = {
+                  "start_url": START_URL,
+                  "listing_pages": listing_pages,
+                  "unique_article_candidates": len(candidates),
+                  "articles_attempted": len(article_pages),
+                  "articles_with_http_200_and_500plus_chars": len(successful),
+                  "article_pages": article_pages,
+              }
+              with open("article-scrape/result.json", "w", encoding="utf-8") as f:
+                  json.dump(output, f, ensure_ascii=False, indent=2)
+
+              print("Listing pages visited:", len(listing_pages))
+              print("Unique article candidates:", len(candidates))
+              print("Article pages attempted:", len(article_pages))
+              print("Articles with HTTP 200 and >=500 text chars:", len(successful))
+              for x in article_pages:
+                  print("ARTICLE:", x.get("http_status"), x.get("text_chars"), x.get("page_title"), x.get("final_url") or x["url"])
+              browser.close()
+
+              # A successful workflow must prove at least one real article was extracted.
+              if not listing_pages or listing_pages[0].get("http_status") != 200:
+                  raise SystemExit("FAIL: listing page did not return HTTP 200")
+              if not successful:
+                  raise SystemExit("FAIL: no article detail page returned HTTP 200 with substantial text")
           PY
           python3 article-scrape/scrape.py
 
