@@ -1,0 +1,105 @@
+name: Cloudflare challenge IPv6 diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/cloudflare-ipv6-challenge-diagnostic.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ipv6-diagnostic:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            label: Ubuntu latest
+          - runner: macos-latest
+            label: macOS latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Diagnose DNS and IPv6 transport to Cloudflare challenge hosts
+        shell: bash
+        run: |
+          set +e
+          mkdir -p ipv6-diagnostics
+          exec > >(tee ipv6-diagnostics/report.txt) 2>&1
+          echo "UTC timestamp: $(date -u)"
+          echo "Runner: $RUNNER_OS / $RUNNER_ARCH / $RUNNER_NAME"
+          uname -a
+          curl --version
+          python3 --version
+
+          echo
+          echo "=== Public egress ==="
+          echo "IPv4:"
+          curl -4fsS --connect-timeout 8 --max-time 12 https://api.ipify.org || true
+          echo
+          echo "IPv6:"
+          curl -6fsS --connect-timeout 8 --max-time 12 https://api64.ipify.org || true
+          echo
+
+          python3 - <<'PY'
+          import json, socket, ssl, urllib.request, datetime
+          hosts = [
+              "brunhild.challenges.cloudflare.com",
+              "challenges.cloudflare.com",
+          ]
+          resolvers = [
+              ("Cloudflare DoH", "https://cloudflare-dns.com/dns-query?name={host}&type={typ}", {"accept":"application/dns-json"}),
+              ("Google DoH", "https://dns.google/resolve?name={host}&type={typ}", {}),
+          ]
+          def doh(url, headers):
+              req=urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  return json.loads(r.read().decode())
+          for host in hosts:
+              print("\n=== HOST", host, "===")
+              try:
+                  infos=socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)
+                  print("SYSTEM getaddrinfo:", sorted(set((x[0],x[4][0]) for x in infos)))
+              except Exception as e:
+                  print("SYSTEM getaddrinfo ERROR:", repr(e))
+              aaaa=[]
+              for name, template, headers in resolvers:
+                  for typ in ("A","AAAA"):
+                      try:
+                          ans=doh(template.format(host=host,typ=typ),headers)
+                          records=[x["data"] for x in ans.get("Answer",[]) if x.get("type")==(1 if typ=="A" else 28)]
+                          print(name,typ,"status",ans.get("Status"),"answers",records,"authority",ans.get("Authority",[]))
+                          if typ=="AAAA": aaaa.extend(records)
+                      except Exception as e:
+                          print(name,typ,"ERROR",repr(e))
+              for addr in sorted(set(aaaa)):
+                  print("DIRECT IPv6 TCP+TLS:",addr)
+                  try:
+                      raw=socket.create_connection((addr,443,0,0),timeout=8)
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as tls:
+                          cert=tls.getpeercert()
+                          print("  CONNECTED protocol=",tls.version(),"cipher=",tls.cipher(),"cert_subject=",cert.get("subject"))
+                  except Exception as e:
+                      print("  CONNECTION ERROR:",type(e).__name__,str(e))
+          PY
+
+          echo
+          echo "=== HTTP control observations (one request each) ==="
+          for URL in "https://zaanstad.progressiefnederland.nl/nieuws/" "https://www.deorkaan.nl/"; do
+            echo "--- $URL"
+            curl -sS -L --connect-timeout 8 --max-time 20 -o /dev/null \
+              -w 'status=%{http_code} protocol=%{http_version} remote=%{remote_ip} dns=%{time_namelookup}s tcp=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s\n' "$URL" || true
+          done
+          echo
+          echo "Diagnostic only: no challenge tokens were replayed and no challenge-solving or access-control bypass was attempted."
+      - name: Upload IPv6 diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudflare-ipv6-diagnostics-${{ matrix.label }}
+          path: ipv6-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
