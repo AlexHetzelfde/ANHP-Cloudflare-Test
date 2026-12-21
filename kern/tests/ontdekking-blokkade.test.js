@@ -113,6 +113,7 @@ test("lukt de pagina alleen via browser-headers, dan staat die route in het bron
     assert.equal(uit.bron.ophaalroute, "browser-headers");
     assert.ok(uit.info.some((t) => /alleen lezen via de route "browser-headers"/.test(t)), (uit.info || []).join(" | "));
   } finally {
+    delete process.env.NHANP_DEBUG_FIREFOX;
     await new Promise((r) => server.close(r));
     hulp.wisHostRoutes();
   }
@@ -160,6 +161,10 @@ test("Cloudflare-uitdaging: Bron toevoegen schakelt over op Firefox en bewaart d
     assert.equal(uit.bron.ophaalroute, "firefox");
     assert.equal(uit.bron.browser.meerLadenMax, 5);
     assert.ok(uit.info.some((t) => /alleen lezen via de route "firefox"/.test(t)), (uit.info || []).join(" | "));
+    // De fallback mag niet alleen de lijst lezen: dezelfde opgeslagen browserroute moet ook de artikelpagina openen.
+    process.env.NHANP_DEBUG_FIREFOX = "1";
+    const detailHtml = await hulp.haalOp(`${basis}/nieuws/bericht-1`, 1, { stil: false });
+    assert.match(detailHtml, /De afdeling heeft een nieuw voorstel gedaan/);
   } finally {
     await new Promise((r) => server.close(r));
     hulp.wisHostRoutes();
