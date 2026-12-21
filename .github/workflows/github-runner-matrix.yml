@@ -1,0 +1,71 @@
+name: GitHub runner network and fingerprint comparison
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/github-runner-matrix.yml"
+
+jobs:
+  compare:
+    name: \${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            label: Ubuntu
+          - runner: windows-latest
+            label: Windows
+          - runner: macos-latest
+            label: macOS
+    runs-on: \${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Record runner and outbound network identity
+        shell: bash
+        run: |
+          echo "=== Runner ==="
+          uname -a || true
+          echo "=== Curl build ==="
+          curl --version
+          echo "=== Public egress IP and ASN/provider metadata ==="
+          curl -fsS --max-time 15 https://ipinfo.io/json || true
+          echo
+          echo "=== Observed TLS and HTTP/2 fingerprints of curl ==="
+          curl -fsS --max-time 20 https://tls.peet.ws/api/clean || true
+          echo
+
+      - name: Compare ordinary HTTP access to target and control
+        shell: bash
+        run: |
+          set +e
+          TARGET="https://zaanstad.progressiefnederland.nl/nieuws/"
+          CONTROL="https://www.deorkaan.nl/"
+          TMP="$(mktemp -d)"
+
+          probe() {
+            label="$1"
+            url="$2"
+            shift 2
+            headers="$TMP/headers"
+            body="$TMP/body"
+            echo
+            echo "===== $label ====="
+            curl -sS -L --max-redirs 5 --connect-timeout 10 --max-time 30 "$@" \
+              -D "$headers" -o "$body" \
+              -w "http_code=%{http_code}\nhttp_version=%{http_version}\nremote_ip=%{remote_ip}\ntime_total=%{time_total}\n" \
+              "$url"
+            echo "--- Relevant response headers ---"
+            grep -iE '^(HTTP/|server:|cf-mitigated:|cf-ray:|location:)' "$headers" || true
+            echo "--- First 350 response-body characters ---"
+            head -c 350 "$body" 2>/dev/null || true
+            echo
+          }
+
+          probe "Target / curl HTTP/1.1" "$TARGET" --http1.1
+          probe "Target / curl HTTP/2" "$TARGET" --http2
+          probe "Control / curl HTTP/1.1" "$CONTROL" --http1.1
+          probe "Control / curl HTTP/2" "$CONTROL" --http2
+
+          rm -rf "$TMP"
