@@ -22,6 +22,12 @@ jobs:
             label: macOS 26
           - runner: windows-2025-vs2026
             label: Windows 2025 vs 2026
+          - runner: ubuntu-26.04-arm
+            label: Ubuntu 26.04 ARM64
+          - runner: windows-11-arm
+            label: Windows 11 ARM64
+          - runner: macos-26-intel
+            label: macOS 26 Intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
